@@ -4,6 +4,9 @@ from math import comb
 # Wzmocnienie filtru zalezy tylko od kappa, wiec sigma_w mozna unormowac do 1
 MEASUREMENT_NOISE = 1.0
 
+# Duza wariancja poczatkowa, bo stan poczatkowy filtru nie jest znany
+INITIAL_UNCERTAINTY = 1e6
+
 
 class IRWmodel:
     def __init__(self, model_order, kappa):
@@ -46,8 +49,8 @@ class KalmanFilter:
         self.W = model.W  
         self.measurement_noise = model.measurement_noise  # nieuzywane
         self.r = model.r
-        # P_{0|0} = sigma_w^2 * I_R
-        self.P0 = model.W[0, 0] * np.eye(self.r) if P0 is None else P0
+        # P_{0|0} = 10^6 * sigma_w^2 * I_R
+        self.P0 = INITIAL_UNCERTAINTY * model.W[0, 0] * np.eye(self.r) if P0 is None else P0
         
         x0 = np.asarray(x0, dtype=float)
 

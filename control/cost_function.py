@@ -1,6 +1,10 @@
 import numpy as np
 from scipy.optimize import linprog
 
+from helpers.messages import RELAXATION_FAILED
+
+LP_INFEASIBLE = 2  # kod statusu linprog: ograniczenia sa sprzeczne
+
 
 def compute_delta_s(prices: list[float]) -> list[float]:
     """
@@ -109,38 +113,103 @@ def build_lp_problem(account_value: float, current_stocks: float, prices: list[f
             "inequality_matrix": inequality_matrix, "inequality_limits": inequality_limits, "variable_limits": variable_limits, "L": horizon}
 
 
+def run_linprog(problem: dict):
+    """
+        Uruchamia linprog na slowniku z build_lp_problem.
+
+        zwraca: wynik linprog (status: 0 - znaleziono rozwiazanie, 2 - ograniczenia sprzeczne)
+    """
+    # linprog: solver programowania liniowego, "highs" to jego szybka metoda
+    return linprog(problem["cost_vector"], A_ub=problem["inequality_matrix"], b_ub=problem["inequality_limits"],
+                   A_eq=problem["equality_matrix"], b_eq=problem["equality_values"],
+                   bounds=problem["variable_limits"], method="highs")
+
+
+def relax_spend_limits(problem: dict) -> tuple[dict, dict] | None:
+    """
+        Rozluznia limity wydatku, gdy LP nie ma rozwiazania. Pomocnicze LP szuka najmniejszych luzow
+        (w sumie po horyzoncie), przy ktorych ograniczenia przestaja byc sprzeczne:
+            min sum_l (s_up_l + s_low_l)
+            spend_lower - s_low_l <= u_l * S_l <= spend_upper + s_up_l,   s_up, s_low >= 0
+        Ograniczenia krytyczne (V >= 0 oraz N_l = N_{l-1} + u_{l-1}) zostaja bez zmian.
+
+        przyjmuje: problem: slownik z build_lp_problem
+        zwraca: (problem z rozluznionymi limitami, luzy), gdzie luzy to slownik
+            upper, lower: o ile $ podniesiono limit kupna / sprzedazy w kazdym dniu, rozmiar (L,)
+            albo None, gdy samo rozluznienie limitow wydatku nie wystarcza
+    """
+    horizon = problem["L"]
+    constraints = problem["inequality_matrix"]
+    limits = problem["inequality_limits"]
+
+    # luzy wchodza tylko do wierszy limitow wydatku (ostatnie 2L), wiersze V >= 0 maja zera
+    slack_matrix = np.vstack([np.zeros((horizon, 2 * horizon)), -np.eye(2 * horizon)])
+    result = run_linprog({
+        "cost_vector": np.concatenate([np.zeros(2 * horizon), np.ones(2 * horizon)]),
+        "inequality_matrix": np.hstack([constraints, slack_matrix]),
+        "inequality_limits": limits,
+        "equality_matrix": np.hstack([problem["equality_matrix"], np.zeros((horizon, 2 * horizon))]),
+        "equality_values": problem["equality_values"],
+        "variable_limits": problem["variable_limits"] + [(0, None)] * (2 * horizon),
+    })
+    if not result.success:
+        return None
+
+    slacks = result.x[2 * horizon:]
+    # minimalny zapas, zeby blad zaokraglen nie zrobil z dokladnych luzow znow sprzecznych ograniczen
+    margin = 1e-6 * max(1.0, float(np.max(np.abs(limits))))
+    slacks = np.where(slacks > margin, slacks, 0.0)
+    relaxed_limits = limits.copy()
+    relaxed_limits[horizon:] += slacks + margin
+
+    return ({**problem, "inequality_limits": relaxed_limits},
+            {"upper": slacks[:horizon].tolist(), "lower": slacks[horizon:].tolist()})
+
+
 def solve_mpc_step(account_value: float, current_stocks: float, prices: list[float],
-                   spend_lower: float, spend_upper: float) -> dict:
+                   spend_lower: float, spend_upper: float, relax_if_infeasible: bool = False) -> dict:
     """
         Rozwiazuje LP z build_lp_problem (te same argumenty).
 
+        przyjmuje dodatkowo:
+            relax_if_infeasible: gdy ograniczenia sa sprzeczne, rozluznij limity wydatku
+                (tylko w tym kroku, o najmniejsza potrzebna wartosc) i rozwiaz ponownie
         zwraca: slownik
             status: "ok" albo komunikat bledu solvera (wtedy brak reszty kluczy)
+            relaxation: None albo luzy z relax_spend_limits, jesli limity trzeba bylo rozluznic
             u_sequence: ile akcji kupic/sprzedac w kazdym dniu, rozmiar (L,)
             N_sequence: liczba akcji przed transakcja w kazdym dniu, rozmiar (L,)
             objective: przewidywany zysk
             V_after: przewidywana wartosc konta po L dniach
     """
     problem = build_lp_problem(account_value, current_stocks, prices, spend_lower, spend_upper)
-    # linprog: solver programowania liniowego, "highs" to jego szybka metoda
-    result = linprog(problem["cost_vector"], A_ub=problem["inequality_matrix"], b_ub=problem["inequality_limits"],
-                     A_eq=problem["equality_matrix"], b_eq=problem["equality_values"],
-                     bounds=problem["variable_limits"], method="highs")
+    result = run_linprog(problem)
+
+    relaxation = None
+    # przy ujemnej wartosci konta jedynym wyjsciem bylby duzy zakup na kredyt, wiec nie rozluzniamy
+    if relax_if_infeasible and account_value >= 0 and result.status == LP_INFEASIBLE:
+        relaxed = relax_spend_limits(problem)
+        if relaxed is None:
+            return {"status": RELAXATION_FAILED.format(error=result.message)}
+        problem, relaxation = relaxed
+        result = run_linprog(problem)
+
     if not result.success:
         return {"status": result.message}
 
     horizon = problem["L"]
-    trades = result.x[:horizon].tolist()       
+    trades = result.x[:horizon].tolist()
     stocks_before_trade = result.x[horizon:].tolist()
     delta_s = compute_delta_s(prices)
-    return {"status": "ok", "u_sequence": trades, "N_sequence": stocks_before_trade,
+    return {"status": "ok", "relaxation": relaxation, "u_sequence": trades, "N_sequence": stocks_before_trade,
             "objective": compute_expected_profit(trades, stocks_before_trade, delta_s),
             "V_after": compute_value_after_horizon(account_value, trades, stocks_before_trade, delta_s)}
 
 
 def plan_from_ckf(price_history: list[float], money: float, number_of_stocks: float,
                   filter_orders: list[int], kappa: float,
-                  weights: dict, days: int, spend_fraction: float = 0.10) -> dict:
+                  weights: dict, days: int, spend_fraction: float = 0.10,
+                  relax_if_infeasible: bool = False) -> dict:
     """
         Liczy prognoze cen na `days` dni i uruchamia
         solve_mpc_step z limitem wydatku +-spend_fraction * wartosc konta na dzien.
@@ -149,6 +218,7 @@ def plan_from_ckf(price_history: list[float], money: float, number_of_stocks: fl
             price_history: historia cen, ostatnia = dzisiejsza
             money: gotowka, number_of_stocks: liczba akcji
             weights: wagi modeli z run_ckf
+            relax_if_infeasible: jak w solve_mpc_step
         zwraca: to samo co solve_mpc_step plus klucz
             prices: [dzisiejsza cena, prognoza...], rozmiar (days+1,)
     """
@@ -159,6 +229,6 @@ def plan_from_ckf(price_history: list[float], money: float, number_of_stocks: fl
     prices = [price_history[-1]] + list(forecast)
     account_value = compute_account_value(money, number_of_stocks, prices[0])
     limit = spend_fraction * account_value
-    plan = solve_mpc_step(account_value, number_of_stocks, prices, -limit, limit)
+    plan = solve_mpc_step(account_value, number_of_stocks, prices, -limit, limit, relax_if_infeasible)
     plan["prices"] = prices
     return plan

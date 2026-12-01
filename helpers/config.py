@@ -1,4 +1,4 @@
-KAPPA = 5
+KAPPA = 1
 NUM_OF_FILTERS = 5
 FILTER_WINDOW = 30  # domyslne okno filtru [sesje]
 MAX_FILTER_WINDOW = 252  # rok gieldowy [sesje]

@@ -18,6 +18,7 @@ from data.stock_data import get_stock_data, StockDataError
 from estimation.ckf import run_ckf, combine_forecasts, estimate_on_window_ckf
 from control.cost_function import plan_from_ckf
 from helpers.config import KAPPA, NUM_OF_FILTERS, MAX_FILTER_WINDOW, DATA_PERIOD
+from helpers.messages import LIMITS_RELAXED
 
 
 PRICE_MODES = {"Zamknięcia": "Close", "Otwarcia": "Open", "Najwyższa": "High", "Najniższa": "Low"}
@@ -78,11 +79,25 @@ def run_analysis(params: dict) -> dict:
 
     plan = plan_from_ckf(price_history, params["cash"], params["stocks"], filter_orders,
                          params["kappa"], weights, days,
-                         params["spend_fraction"])
+                         params["spend_fraction"], relax_if_infeasible=True)
 
     return {"params": params, "price_history": price_history, "weights": weights,
             "forecasts_on_window": forecasts_on_window, "window_prices": window_prices,
             "window_combined": window_combined, "estimates": estimates, "plan": plan}
+
+
+def describe_relaxation(result: dict) -> str:
+    """
+        Opis dla uzytkownika: w ktorych dniach i do jakiej kwoty rozluzniono limit transakcji.
+    """
+    params, plan = result["params"], result["plan"]
+    limit = params["spend_fraction"] * (params["cash"] + params["stocks"] * plan["prices"][0])
+    details = []
+    for side, name in (("upper", "kupno"), ("lower", "sprzedaż")):
+        for day, slack in enumerate(plan["relaxation"][side]):
+            if slack > 0:
+                details.append(f"Dzień {day}, {name}: do {limit + slack:,.2f} $ (+{slack:,.2f} $)")
+    return LIMITS_RELAXED.format(limit=limit, details="\n".join(details))
 
 
 def style_axes(ax):
@@ -345,7 +360,7 @@ class App(tk.Tk):
         weights_tab = ttk.Frame(notebook, style="Card.TFrame", padding=12)
         notebook.add(weights_tab, text="  Wagi modeli  ")
         self.weights_table = self._make_table(weights_tab, [
-            ("order", "RZĄD FILTRA", 120), ("weight", "WAGA μ", 140), ("mae", "MAE NA OKNIE", 140)])
+            ("order", "RZĄD FILTRA", 120), ("weight", "WAGA", 140), ("mae", "MAE NA OKNIE", 140)])
         self.weights_table.pack(side=tk.LEFT, fill=tk.Y)
         self.weights_figure = Figure(figsize=(5, 4), dpi=100, layout="constrained", facecolor=SURFACE)
         self.weights_canvas = FigureCanvasTkAgg(self.weights_figure, master=weights_tab)
@@ -440,6 +455,9 @@ class App(tk.Tk):
             return
 
         self._show_result(result)
+        if result["plan"]["relaxation"] is not None:
+            self.status.set("⚠  Gotowe, rozluźniono limit transakcji")
+            messagebox.showwarning("Rozluźniono ograniczenia", describe_relaxation(result))
 
     def _on_close(self):
         self.executor.shutdown(wait=False, cancel_futures=True)
